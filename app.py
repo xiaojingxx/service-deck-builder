@@ -438,7 +438,21 @@ def get_body_placeholder(slide):
     return None
 
 
-def set_shape_text(shape, text, font_size_pt=None, line_spacing=None):
+def hex_to_rgb(color):
+    from pptx.dml.color import RGBColor
+    color = str(color or "").lstrip("#")
+    return RGBColor.from_string(color.upper()) if re.fullmatch(r"[0-9A-Fa-f]{6}", color) else None
+
+
+def style_run(run, font_name=None, color=None):
+    if font_name:
+        run.font.name = font_name
+    rgb = hex_to_rgb(color) if color else None
+    if rgb is not None:
+        run.font.color.rgb = rgb
+
+
+def set_shape_text(shape, text, font_size_pt=None, line_spacing=None, font_name=None, color=None):
     if shape is None or not getattr(shape, "has_text_frame", False):
         return
 
@@ -458,6 +472,7 @@ def set_shape_text(shape, text, font_size_pt=None, line_spacing=None):
 
         if font_size_pt is not None:
             run.font.size = Pt(font_size_pt)
+        style_run(run, font_name, color)
 
 
 def delete_all_slides(prs):
@@ -820,7 +835,25 @@ def link_run_to_slide(run, source_slide, target_slide):
     hlink.set("action", "ppaction://hlinksldjump")
 
 
-def apply_song_part_footers(prs, song_slides, slide_parts):
+def set_slide_background_image(slide, image_bytes):
+    """Use a picture as this slide's background (behind the layout's own shapes and footers)."""
+    _image_part, rId = slide.part.get_or_add_image_part(BytesIO(image_bytes))
+    cSld = slide._element.find(qn("p:cSld"))
+    old = cSld.find(qn("p:bg"))
+    if old is not None:
+        cSld.remove(old)
+    bg = etree.fromstring(
+        '<p:bg xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<p:bgPr><a:blipFill dpi="0" rotWithShape="1">'
+        f'<a:blip r:embed="{rId}"/><a:srcRect/><a:stretch><a:fillRect/></a:stretch>'
+        '</a:blipFill><a:effectLst/></p:bgPr></p:bg>'
+    )
+    cSld.insert(0, bg)
+
+
+def apply_song_part_footers(prs, song_slides, slide_parts, font_name=None, color=None):
     """
     song_slides: the pptx slide objects of ONE song, in order.
     slide_parts: matching [{"label", "new_part"}] list.
@@ -845,6 +878,7 @@ def apply_song_part_footers(prs, song_slides, slide_parts):
             tf.clear()
             run = tf.paragraphs[0].add_run()
             run.text = part["label"]
+            style_run(run, font_name, color)
             if is_fallback:
                 tf.paragraphs[0].alignment = PP_ALIGN.LEFT
                 run.font.size = Pt(PART_FOOTER_FONT_SIZE_PT)
@@ -863,6 +897,7 @@ def apply_song_part_footers(prs, song_slides, slide_parts):
             if n > 0:
                 sep = p.add_run()
                 sep.text = PART_NAV_SEPARATOR
+                style_run(sep, font_name, color)
                 if is_fallback:
                     sep.font.size = Pt(PART_FOOTER_FONT_SIZE_PT)
 
@@ -871,6 +906,7 @@ def apply_song_part_footers(prs, song_slides, slide_parts):
 
             run = p.add_run()
             run.text = label
+            style_run(run, font_name, color)
             if is_fallback:
                 run.font.size = Pt(PART_FOOTER_FONT_SIZE_PT)
             if key == current_key:
@@ -1937,6 +1973,12 @@ def add_song_block_to_prs(prs, song, first_layout, rest_layout):
 
     full_title = f"UMH {umh_number} {title}".strip() if umh_number else title
 
+    # background picture, font and colour for this song (deck settings + this song's overrides)
+    style = resolve_song_style(song, prs) if "resolve_song_style" in globals() else {}
+    font_name = style.get("font")
+    color = style.get("color")
+    background = style.get("background")
+
     song_slide_objs = []
 
     for i, slide_lines in enumerate(slides):
@@ -1944,12 +1986,14 @@ def add_song_block_to_prs(prs, song, first_layout, rest_layout):
 
         if i == 0:
             slide = prs.slides.add_slide(first_layout)
-            set_shape_text(slide.shapes.title, full_title)
+            set_shape_text(slide.shapes.title, full_title, font_name=font_name, color=color)
             set_shape_text(
                 get_body_placeholder(slide),
                 lyrics_text,
                 font_size_pt=lyrics_font_size_pt,
                 line_spacing=line_spacing,
+                font_name=font_name,
+                color=color,
             )
         else:
             slide = prs.slides.add_slide(rest_layout)
@@ -1958,12 +2002,16 @@ def add_song_block_to_prs(prs, song, first_layout, rest_layout):
                 lyrics_text,
                 font_size_pt=lyrics_font_size_pt,
                 line_spacing=line_spacing,
+                font_name=font_name,
+                color=color,
             )
 
+        if background:
+            set_slide_background_image(slide, background)
         song_slide_objs.append(slide)
 
     # Footers go on after all of the song's slides exist, so links have targets
-    apply_song_part_footers(prs, song_slide_objs, song.get("slide_parts"))
+    apply_song_part_footers(prs, song_slide_objs, song.get("slide_parts"), font_name=font_name, color=color)
 
     end_idx = len(prs.slides) - 1
     return start_idx, end_idx
@@ -2566,6 +2614,13 @@ import datetime as dt
 # Put the church template(s) in a "templates" folder next to app.py (in the GitHub repo)
 # and they load by themselves. Projectionists can still upload a different one.
 TEMPLATE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "templates")
+# Each folder inside "backgrounds" (next to app.py) is a background pack, e.g. backgrounds/Advent/
+BACKGROUND_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "backgrounds")
+BACKGROUND_EXTENSIONS = (".jpg", ".jpeg", ".png")
+NO_BACKGROUNDS = "__none__"
+# Fonts found on standard Windows and Mac computers, so the deck looks the same when presented
+FONT_CHOICES = ["Arial", "Calibri", "Cambria", "Georgia", "Segoe UI", "Tahoma",
+                "Times New Roman", "Trebuchet MS", "Verdana"]
 DECK_FILE_PREFIX = "MCI Service"
 
 STEPS = ["template", "songs", "check", "download"]
@@ -2590,6 +2645,11 @@ FLOW_DEFAULTS = {
     "bundled_templates_loaded": False,
     "add_method": "docx",
     "deck_file_name": None,
+    "bg_pack": None,          # None = first pack in backgrounds/, "__none__" = no backgrounds
+    "bg_dim": 30,             # % darkening so white lyrics stay readable
+    "deck_font": "",          # "" = template's font
+    "deck_color": "",         # "" = template's colour
+    "deck_color_on": False,
 }
 for key, value in FLOW_DEFAULTS.items():
     if key not in st.session_state:
@@ -2626,10 +2686,11 @@ def load_bundled_templates():
         st.session_state["selected_template_name"] = names[0]
 
 
-def persistent_widget(widget_fn, label, state_key, **kwargs):
+def persistent_widget(widget_fn, label, state_key, rebuild=False, **kwargs):
     """
     Streamlit forgets a widget's value when the widget isn't on screen (e.g. on another step).
     Keep the value in its own session key and give the widget a separate key.
+    rebuild=True: changing it means the deck has to be built again.
     """
     widget_key = f"_w_{state_key}"
     if widget_key not in st.session_state:
@@ -2637,6 +2698,8 @@ def persistent_widget(widget_fn, label, state_key, **kwargs):
 
     def _copy():
         st.session_state[state_key] = st.session_state[widget_key]
+        if rebuild:
+            clear_service_outputs()
 
     return widget_fn(label, key=widget_key, on_change=_copy, **kwargs)
 
@@ -2684,7 +2747,8 @@ SMART_SPLIT_DEFAULT_LINES = 4
 
 def make_song_item(umh, title, lyrics_text, section_id, smart_split=False,
                    font_size=None, line_spacing=None, song_id=None,
-                   split_chars=None, split_lines=None, order=None, order_text=""):
+                   split_chars=None, split_lines=None, order=None, order_text="",
+                   font=None, color=None, bg_image=None):
     split_chars = int(split_chars or SMART_SPLIT_DEFAULT_CHARS)
     split_lines = int(split_lines or SMART_SPLIT_DEFAULT_LINES)
     slides, slide_parts = get_current_slides_and_parts(
@@ -2710,6 +2774,10 @@ def make_song_item(umh, title, lyrics_text, section_id, smart_split=False,
         # the order the parts are sung in (None = as written)
         "order": list(order) if order else None,
         "order_text": order_text or "",
+        # this song's own look; None = use the deck settings / automatic background
+        "font": font or None,
+        "color": color or None,
+        "bg_image": bg_image or None,
     }
 
 
@@ -2927,6 +2995,158 @@ def render_song_preview(item, template_bytes):
 
 
 # =========================================================
+# BACKGROUND PACKS AND TEXT STYLE
+# =========================================================
+def _natural_key(name):
+    return [int(p) if p.isdigit() else p.lower() for p in re.split(r"(\d+)", name)]
+
+
+def list_background_packs():
+    if not os.path.isdir(BACKGROUND_DIR):
+        return []
+    packs = []
+    for name in sorted(os.listdir(BACKGROUND_DIR), key=_natural_key):
+        folder = os.path.join(BACKGROUND_DIR, name)
+        if os.path.isdir(folder) and pack_images(name):
+            packs.append(name)
+    return packs
+
+
+def pack_images(pack):
+    folder = os.path.join(BACKGROUND_DIR, pack or "")
+    if not pack or not os.path.isdir(folder):
+        return []
+    return sorted(
+        (f for f in os.listdir(folder) if f.lower().endswith(BACKGROUND_EXTENSIONS) and not f.startswith(".")),
+        key=_natural_key,
+    )
+
+
+def active_pack():
+    choice = st.session_state.get("bg_pack")
+    if choice == NO_BACKGROUNDS:
+        return None
+    packs = list_background_packs()
+    if choice in packs:
+        return choice
+    return packs[0] if packs else None
+
+
+@st.cache_data(show_spinner=False, max_entries=200)
+def prepared_background(path, mtime, dim_percent, aspect):
+    """Crop the picture to the slide's shape, shrink it, darken it by dim_percent. Returns JPEG bytes."""
+    img = Image.open(path).convert("RGB")
+    w, h = img.size
+    if w / h > aspect:          # too wide: trim the sides
+        new_w = int(h * aspect)
+        img = img.crop(((w - new_w) // 2, 0, (w - new_w) // 2 + new_w, h))
+    else:                       # too tall: trim top and bottom
+        new_h = int(w / aspect)
+        img = img.crop((0, (h - new_h) // 2, w, (h - new_h) // 2 + new_h))
+    if img.width > 1920:
+        img = img.resize((1920, int(1920 / aspect)), Image.LANCZOS)
+    if dim_percent:
+        img = Image.blend(img, Image.new("RGB", img.size, (0, 0, 0)), min(dim_percent, 90) / 100)
+    out = io.BytesIO()
+    img.save(out, format="JPEG", quality=85, optimize=True)
+    return out.getvalue()
+
+
+@st.cache_data(show_spinner=False, max_entries=400)
+def background_thumbnail(path, mtime, dim_percent=0):
+    """Small preview of a background, darkened the same way as on the slides."""
+    full = prepared_background(path, mtime, dim_percent, 16 / 9)
+    img = Image.open(io.BytesIO(full))
+    img.thumbnail((320, 180))
+    out = io.BytesIO()
+    img.save(out, format="JPEG", quality=80)
+    return out.getvalue()
+
+
+def background_path(pack, name):
+    return os.path.join(BACKGROUND_DIR, pack, name)
+
+
+def deck_song_ids():
+    """Song ids in the order they appear in the deck (sections in template order)."""
+    return [song.get("song_id") for _, song in get_ordered_songs_for_output(st.session_state.get("setlist", []))]
+
+
+def background_assignments(images, ignore_choice_of=None):
+    """
+    Picture for every song, in deck order. Songs cycle through the pack (song 1 -> picture 1,
+    song 2 -> picture 2, ...), a song's own choice wins, and the automatic pick skips a picture
+    if it would repeat the song just before.
+    """
+    result, k, prev = {}, 0, None
+    n = len(images)
+    for _, song in get_ordered_songs_for_output(st.session_state.get("setlist", [])):
+        sid = song.get("song_id")
+        own = song.get("bg_image") if sid != ignore_choice_of else None
+        if own in images:
+            name = own
+        else:
+            name = images[k % n]
+            if n > 1 and name == prev:
+                k += 1
+                name = images[k % n]
+            k += 1
+        result[sid] = name
+        prev = name
+    return result
+
+
+def auto_background_name(song_id, images):
+    """The picture this song gets automatically (ignoring any choice made for it)."""
+    if not images:
+        return None
+    assigned = background_assignments(images, ignore_choice_of=song_id)
+    if song_id in assigned:
+        return assigned[song_id]
+    return images[len(assigned) % len(images)]  # a song not yet in the service
+
+
+def resolve_song_style(song, prs):
+    """Font, colour and background picture for a song: its own choices, else the deck settings."""
+    ss = st.session_state
+    saved = next((s for s in ss.get("setlist", []) if s.get("song_id") == song.get("song_id")), {})
+
+    def pick(key):
+        return song.get(key) if key in song else saved.get(key)
+
+    style = {
+        "font": pick("font") or ss.get("deck_font") or None,
+        "color": pick("color") or (ss.get("deck_color") if ss.get("deck_color_on") else None) or None,
+        "background": None,
+    }
+    pack = active_pack()
+    images = pack_images(pack)
+    if images:
+        name = pick("bg_image")
+        if name not in images:
+            name = auto_background_name(song.get("song_id"), images)
+        path = background_path(pack, name)
+        style["background"] = prepared_background(
+            path, os.path.getmtime(path), int(ss.get("bg_dim", 30) or 0),
+            round(prs.slide_width / prs.slide_height, 4),
+        )
+    return style
+
+
+def show_pack_thumbnails(pack, columns=6, limit=12):
+    images = pack_images(pack)
+    shown = images[:limit]
+    for start in range(0, len(shown), columns):
+        cols = st.columns(columns)
+        for col, name in zip(cols, shown[start:start + columns]):
+            path = background_path(pack, name)
+            col.image(background_thumbnail(path, os.path.getmtime(path), int(st.session_state.get("bg_dim", 30) or 0)),
+                      caption=f"{images.index(name) + 1}. {os.path.splitext(name)[0]}", use_container_width=True)
+    if len(images) > limit:
+        st.caption(f"… and {len(images) - limit} more")
+
+
+# =========================================================
 # CHORD SHEET (PDF) IMPORT
 # =========================================================
 CHORD_TOKEN_RE = re.compile(
@@ -3138,7 +3358,39 @@ def edit_song_dialog(song_id):
     )
     order, order_text = order_controls(f"d_{v}", lyrics, song.get("order_text", ""))
 
-    with st.expander("Text size and line spacing"):
+    with st.expander("Background and text style"):
+        bg_image, font, color = None, None, None
+        pack = active_pack()
+        images = pack_images(pack)
+        if images:
+            auto_name = auto_background_name(song_id, images)
+            choices = [""] + images
+            current_bg = song.get("bg_image") if song.get("bg_image") in images else ""
+            bg_image = st.selectbox(
+                "Background",
+                choices,
+                index=choices.index(current_bg),
+                format_func=lambda n: f"Automatic ({os.path.splitext(auto_name)[0]})" if not n else os.path.splitext(n)[0],
+                key=f"d_bg_{v}",
+            ) or None
+            shown = bg_image or auto_name
+            path = background_path(pack, shown)
+            st.image(background_thumbnail(path, os.path.getmtime(path), int(st.session_state.get("bg_dim", 30) or 0)),
+                     width=240)
+        deck_font = st.session_state.get("deck_font") or "template default"
+        font = st.selectbox(
+            "Font",
+            [""] + FONT_CHOICES,
+            index=([""] + FONT_CHOICES).index(song.get("font")) if song.get("font") in FONT_CHOICES else 0,
+            format_func=lambda f: f"Deck setting ({deck_font})" if not f else f,
+            key=f"d_font_{v}",
+        ) or None
+        own_color = st.checkbox("Own text colour for this song", value=bool(song.get("color")), key=f"d_oc_{v}")
+        if own_color:
+            default_color = song.get("color") or (
+                st.session_state.get("deck_color") if st.session_state.get("deck_color_on") else None
+            ) or "#FFFFFF"
+            color = st.color_picker("Text colour", value=default_color, key=f"d_col_{v}")
         fo = st.checkbox("Set lyrics size", value=song.get("lyrics_font_size_pt") is not None, key=f"d_fo_{v}")
         fs = st.slider("Lyrics size (pt)", 12, 60, value=int(song.get("lyrics_font_size_pt") or 32),
                        key=f"d_fs_{v}", disabled=not fo)
@@ -3151,6 +3403,7 @@ def edit_song_dialog(song_id):
         fs if fo else None, sp if so else None, song_id=song_id,
         split_chars=split_chars, split_lines=split_lines,
         order=order, order_text=order_text,
+        font=font, color=color, bg_image=bg_image,
     )
 
     nav_labels, _ = build_part_nav(item["slide_parts"])
@@ -3250,6 +3503,58 @@ st.divider()
 # =========================================================
 # STEP 1: TEMPLATE
 # =========================================================
+def render_backgrounds_and_text():
+    ss = st.session_state
+    st.markdown("#### Backgrounds and text")
+    st.caption("Applies to song slides. The template's own slides keep their design. "
+               "You can change any song's background, font or colour in its editor.")
+
+    packs = list_background_packs()
+    if packs:
+        options = [NO_BACKGROUNDS] + packs
+        current = active_pack() or NO_BACKGROUNDS
+
+        def _pick_pack():
+            ss["bg_pack"] = ss["_w_pack_choice"]
+            clear_service_outputs()
+
+        st.selectbox(
+            "Background pack",
+            options,
+            index=options.index(current),
+            format_func=lambda x: "None (use the template's background)" if x == NO_BACKGROUNDS else x,
+            key="_w_pack_choice",
+            on_change=_pick_pack,
+        )
+        pack = active_pack()
+        if pack:
+            st.caption(f"{len(pack_images(pack))} pictures. Songs take them in order: "
+                       "song 1 gets picture 1, song 2 gets picture 2, and so on.")
+            persistent_widget(
+                st.slider, "Dim backgrounds", "bg_dim", rebuild=True,
+                min_value=0, max_value=70, step=5, format="%d%%",
+                help="Darkens the pictures so the lyrics are easier to read.",
+            )
+            show_pack_thumbnails(pack)
+    else:
+        st.caption("No background packs yet. To add one, make a folder of pictures (.jpg or .png) "
+                   "inside a backgrounds folder in the GitHub repo, e.g. backgrounds/Default/.")
+
+    c1, c2 = st.columns(2)
+    with c1:
+        persistent_widget(
+            st.selectbox, "Font", "deck_font", rebuild=True,
+            options=[""] + FONT_CHOICES,
+            format_func=lambda f: "Template default" if not f else f,
+        )
+    with c2:
+        persistent_widget(st.checkbox, "Use one text colour for all songs", "deck_color_on", rebuild=True)
+        if ss.get("deck_color_on"):
+            if not ss.get("deck_color"):
+                ss["deck_color"] = "#FFFFFF"
+            persistent_widget(st.color_picker, "Text colour", "deck_color", rebuild=True)
+
+
 def render_template_step():
     st.subheader("1. Template")
     st.caption("The church template loads by itself. Change it only for a special service.")
@@ -3328,6 +3633,8 @@ def render_template_step():
             clear_service_outputs()
     elif template_ok:
         st.info(f'This template has no "{DIVIDER_LAYOUT_NAME}" slides, so songs can\'t be placed into sections.')
+
+    render_backgrounds_and_text()
 
     with st.expander("Advanced"):
         persistent_widget(st.checkbox, "Keep the template's own slides", "preserve_template_slides")
