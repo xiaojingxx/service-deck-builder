@@ -109,6 +109,7 @@ DEFAULTS = {
     "setlist_selected_index": 0,
     "uploaded_templates": {},
     "selected_template_name": None,
+    "template_layout_choices": {},
     "editor_umh": "",
     "editor_title": "",
     "editor_text": "",
@@ -400,7 +401,130 @@ def get_layout_by_name(prs, layout_name):
         for slide_layout in slide_master.slide_layouts:
             if slide_layout.name.strip() == layout_name:
                 return slide_layout
+    if layout_name == REST_LAYOUT_NAME:  # one layout can serve all of a song's slides
+        return get_layout_by_name(prs, FIRST_LAYOUT_NAME)
     return None
+
+
+# ---- Using a template that doesn't have the app's own layout names ----
+LAYOUT_ROLES = {
+    "first": FIRST_LAYOUT_NAME,
+    "rest": REST_LAYOUT_NAME,
+    "divider": DIVIDER_LAYOUT_NAME,
+}
+
+
+def all_layouts(prs):
+    return [layout for master in prs.slide_masters for layout in master.slide_layouts]
+
+
+def layout_text_support(layout):
+    """(has a title box, has a text box that can hold lyrics)"""
+    from pptx.enum.shapes import PP_PLACEHOLDER as PH
+    footer_idxs = {i for i in get_part_footer_idxs(layout).values() if i is not None}
+    types = [
+        ph.placeholder_format.type for ph in layout.placeholders
+        if ph.placeholder_format.idx not in footer_idxs
+    ]
+    has_title = any(t in (PH.TITLE, PH.CENTER_TITLE) for t in types)
+    has_body = any(t in (PH.BODY, PH.OBJECT, PH.SUBTITLE) for t in types)
+    return has_title, has_body
+
+
+@st.cache_data(show_spinner=False, max_entries=20)
+def inspect_template_layouts(template_bytes: bytes):
+    """
+    Which layouts the template has, and the best guess for each job the app needs.
+    Layouts that already carry the app's names always win. Values are positions in all_layouts().
+    """
+    prs = open_presentation_from_bytes(template_bytes)
+    layouts = all_layouts(prs)
+    names = [layout.name.strip() or f"Layout {i + 1}" for i, layout in enumerate(layouts)]
+    support = [layout_text_support(layout) for layout in layouts]
+    kinds = [layout._element.get("type") for layout in layouts]
+    used = {layouts.index(slide.slide_layout) for slide in prs.slides if slide.slide_layout in layouts}
+
+    def named(layout_name):
+        return names.index(layout_name) if layout_name in names else None
+
+    first, rest, divider = (named(n) for n in LAYOUT_ROLES.values())
+    missing = [role for role, n in LAYOUT_ROLES.items() if named(n) is None]
+
+    # Dividers: "Section Header" layouts, only if the template's slides really use one
+    if divider is None:
+        divider = next(
+            (i for i in sorted(used)
+             if kinds[i] == "secHead" or re.search(r"section|divider", names[i], re.I)),
+            None,
+        )
+
+    first_options = [i for i, (title, body) in enumerate(support) if title and body]
+    rest_options = [i for i, (_title, body) in enumerate(support) if body]
+
+    def best(options):
+        # Prefer the ordinary "Title and Content" kind; avoid opening and section slides
+        def score(i):
+            return (
+                kinds[i] not in ("obj", "tx"),
+                kinds[i] in ("title", "ctrTitle", "secHead") or i == divider,
+                i,
+            )
+        return min(options, key=score) if options else None
+
+    if first is None:
+        first = best(first_options)
+    if rest is None:
+        rest = first if first in rest_options else best(rest_options)
+
+    return {
+        "names": names,
+        "missing": missing,
+        "guess": {"first": first, "rest": rest, "divider": divider},
+        "options": {"first": first_options, "rest": rest_options, "divider": list(range(len(names)))},
+    }
+
+
+@st.cache_data(show_spinner=False, max_entries=10)
+def adapt_template_bytes(template_bytes: bytes, first, rest, divider) -> bytes:
+    """
+    Copy of the template in which the chosen layouts carry the names the app looks for.
+    Only layout names change; the design and the slides are untouched.
+    """
+    prs = open_presentation_from_bytes(template_bytes)
+    layouts = all_layouts(prs)
+    chosen = {"first": first, "rest": rest, "divider": divider}
+
+    def rename(layout, name):
+        layout._element.cSld.set("name", name)
+
+    for role, idx in chosen.items():
+        if role == "rest" and idx == first:
+            idx = None  # one layout does both jobs; get_layout_by_name() falls back to it
+        name = LAYOUT_ROLES[role]
+        for i, layout in enumerate(layouts):
+            if i != idx and layout.name.strip() == name:
+                rename(layout, f"{name} (not used)")
+        if idx is not None:
+            rename(layouts[idx], name)
+
+    output = BytesIO()
+    prs.save(output)
+    return output.getvalue()
+
+
+def template_layout_choice(name, template_bytes):
+    """The guess for this template, with any choices the user made on top."""
+    info = inspect_template_layouts(template_bytes)
+    saved = st.session_state["template_layout_choices"].get(name, {})
+    return info, {**info["guess"], **saved}
+
+
+def ready_template_bytes(name, template_bytes):
+    """Template bytes the rest of the app can use, whatever the layouts are called."""
+    info, choice = template_layout_choice(name, template_bytes)
+    if not info["missing"] or choice["first"] is None or choice["rest"] is None:
+        return template_bytes
+    return adapt_template_bytes(template_bytes, choice["first"], choice["rest"], choice["divider"])
 
 
 def find_layout_placeholder_idx(layout, name):
@@ -1071,9 +1195,10 @@ def validate_template_bytes(template_bytes: bytes):
     rest_layout = get_layout_by_name(prs, REST_LAYOUT_NAME)
 
     if first_layout is None:
-        errors.append(f"Missing layout: {FIRST_LAYOUT_NAME}")
-    if rest_layout is None:
-        errors.append(f"Missing layout: {REST_LAYOUT_NAME}")
+        errors.append(
+            "This template has no layout with both a title and a text box, so there is nowhere to put "
+            "lyrics. In PowerPoint, add one under View → Slide Master, then upload it again."
+        )
 
     if errors:
         return False, errors, warnings
@@ -1284,9 +1409,8 @@ def flatten_blocks_to_setlist(service_order_blocks, song_store):
 
 
 def sync_block_model_from_setlist():
+    # With no sections, every song goes in the unassigned block at the end of the deck
     template_sections = st.session_state.get("template_sections", []) or []
-    if not template_sections:
-        return
 
     current_blocks = st.session_state.get("service_order_blocks", []) or []
     song_store = st.session_state.get("song_store", {}) or {}
@@ -1441,10 +1565,7 @@ def load_song_preview_if_possible():
         and soffice_available()
     ):
         try:
-            template_bytes = st.session_state["uploaded_templates"][
-                st.session_state["selected_template_name"]
-            ]
-            template_ok, _, _ = validate_template_bytes(template_bytes)
+            template_bytes, template_ok, _, _ = selected_template_info()
 
             if template_ok:
                 current_slides, current_slide_parts = get_current_slides_and_parts(
@@ -1961,6 +2082,29 @@ def import_service_order_from_docx(docx_file, template_sections):
 # =========================================================
 # PPT BUILD HELPERS
 # =========================================================
+def selected_template_is_matched():
+    """True when the selected template lacks the app's own song layouts, so ordinary ones are used."""
+    name = st.session_state.get("selected_template_name")
+    raw = st.session_state["uploaded_templates"].get(name)
+    return raw is not None and "first" in inspect_template_layouts(raw)["missing"]
+
+
+def remove_bullets(shape):
+    """Ordinary PowerPoint text boxes have bullet points; lyrics shouldn't."""
+    for paragraph in shape.text_frame.paragraphs:
+        pPr = paragraph._p.get_or_add_pPr()
+        pPr.set("marL", "0")
+        pPr.set("indent", "0")
+        for tag in ("a:buNone", "a:buAutoNum", "a:buChar", "a:buBlip"):
+            for el in pPr.findall(qn(tag)):
+                pPr.remove(el)
+        etree.SubElement(pPr, qn("a:buNone"))
+        for tag in ("a:tabLst", "a:defRPr", "a:extLst"):  # must come after buNone
+            for el in pPr.findall(qn(tag)):
+                pPr.remove(el)
+                pPr.append(el)
+
+
 def add_song_block_to_prs(prs, song, first_layout, rest_layout):
     start_idx = len(prs.slides)
 
@@ -1980,6 +2124,7 @@ def add_song_block_to_prs(prs, song, first_layout, rest_layout):
     background = style.get("background")
 
     song_slide_objs = []
+    plain_layouts = selected_template_is_matched()
 
     for i, slide_lines in enumerate(slides):
         lyrics_text = "\n".join(slide_lines)
@@ -1997,6 +2142,8 @@ def add_song_block_to_prs(prs, song, first_layout, rest_layout):
             )
         else:
             slide = prs.slides.add_slide(rest_layout)
+            if slide.shapes.title is not None:  # the title only shows on a song's first slide
+                remove_shape(slide.shapes.title)
             set_shape_text(
                 get_body_placeholder(slide),
                 lyrics_text,
@@ -2006,6 +2153,8 @@ def add_song_block_to_prs(prs, song, first_layout, rest_layout):
                 color=color,
             )
 
+        if plain_layouts:
+            remove_bullets(get_body_placeholder(slide))
         if background:
             set_slide_background_image(slide, background)
         song_slide_objs.append(slide)
@@ -2047,7 +2196,7 @@ class ExistingDeckTemplate:
                         return layout
                 except Exception:
                     pass
-        return self.prs.slide_layouts[fallback_index]
+        return self.prs.slide_layouts[min(fallback_index, len(self.prs.slide_layouts) - 1)]
 
 def create_combined_ppt(setlist, template_bytes: bytes):
     """
@@ -2543,7 +2692,9 @@ def get_service_song_start_slides(setlist, template_bytes: bytes):
     songs_by_sec = {sec_id: song_pairs for sec_id, _, song_pairs in groups if sec_id is not None}
     unassigned = next((song_pairs for sec_id, _, song_pairs in groups if sec_id is None), [])
 
-    slide_counter = 1
+    # slides that come before the first divider (all of them when there are no dividers)
+    total = len(open_presentation_from_bytes(template_bytes).slides)
+    slide_counter = 1 + total - sum(1 + len(sec.get("content_slide_indices", [])) for sec in sections)
 
     for sec in sections:
         slide_counter += 1
@@ -2598,8 +2749,11 @@ def selected_template_info():
     if template_name not in uploaded:
         return None, False, [], []
 
-    template_bytes = uploaded[template_name]
-    ok, errors, warnings = validate_template_bytes(template_bytes)
+    try:
+        template_bytes = ready_template_bytes(template_name, uploaded[template_name])
+        ok, errors, warnings = validate_template_bytes(template_bytes)
+    except Exception:
+        return uploaded[template_name], False, ["This file couldn't be opened as a PowerPoint template."], []
     return template_bytes, ok, errors, warnings
 
 
@@ -2732,7 +2886,7 @@ def default_song_section_id():
 def section_selectbox(label, current_id, key):
     sections = st.session_state.get("template_sections", []) or []
     if not sections:
-        st.caption("Load a template in step 1 to choose a section.")
+        st.caption("This template has no sections, so the song goes at the end of the deck.")
         return None
     ids = [sec["id"] for sec in sections]
     names = {sec["id"]: sec["title"] for sec in sections}
@@ -3449,6 +3603,15 @@ if selected_template_bytes and selected_template_ok:
             sec["title"]: (sec["id"] in st.session_state.get("hidden_section_ids", []))
             for sec in old_sections
         }
+        if [(s["id"], s["title"]) for s in old_sections] != [(s["id"], s["title"]) for s in current_sections]:
+            # Section ids are just positions, so match songs to the new template by section title
+            old_titles = {sec["id"]: canonicalize_section_label(sec["title"]) for sec in old_sections}
+            new_ids = {canonicalize_section_label(sec["title"]): sec["id"] for sec in current_sections}
+            for song in st.session_state["setlist"]:
+                title = old_titles.get(song.get("section_id")) or song.get("section_title_wanted")
+                song["section_title_wanted"] = title
+                song["section_id"] = new_ids.get(title)
+            st.session_state["service_order_blocks"] = []
         st.session_state["template_sections"] = current_sections
         st.session_state["hidden_section_ids"] = [
             sec["id"] for sec in current_sections if old_hidden_by_title.get(sec["title"], False)
@@ -3555,6 +3718,41 @@ def render_backgrounds_and_text():
             persistent_widget(st.color_picker, "Text colour", "deck_color", rebuild=True)
 
 
+def render_layout_choices(name):
+    """For templates without the app's layout names: show what was matched and let the user change it."""
+    raw = st.session_state["uploaded_templates"].get(name)
+    if raw is None:
+        return
+    try:
+        info, choice = template_layout_choice(name, raw)
+    except Exception:
+        return
+    if not info["missing"] or choice["first"] is None or choice["rest"] is None:
+        return
+
+    with st.container(border=True):
+        st.markdown("**Which slide layouts to use**")
+        st.caption("Matched automatically for this template. Change these if the slides look wrong in step 3.")
+        labels = {"first": "Song's first slide", "rest": "Song's other slides", "divider": "Section dividers"}
+        for col, (role, label) in zip(st.columns(3), labels.items()):
+            options = list(info["options"][role])
+            if role == "divider":
+                options = [None] + options
+            elif choice[role] not in options:
+                options = [choice[role]] + options
+            picked = col.selectbox(
+                label,
+                options,
+                index=options.index(choice[role]),
+                format_func=lambda i: "None" if i is None else info["names"][i],
+                key=f"layout_{role}_{name}",
+            )
+            if picked != choice[role]:
+                st.session_state["template_layout_choices"].setdefault(name, {})[role] = picked
+                clear_service_outputs()
+                st.rerun()
+
+
 def render_template_step():
     st.subheader("1. Template")
     st.caption("The church template loads by itself. Change it only for a special service.")
@@ -3583,7 +3781,11 @@ def render_template_step():
         for warn in warnings:
             st.caption(f"Note: {warn}")
 
+        if template_ok:
+            render_layout_choices(template_name)
+
     with st.expander("Use a different template", expanded=template_bytes is None):
+        st.caption("Any PowerPoint file works if it has a layout with a title and a text box.")
         uploads = st.file_uploader(
             "Upload a template (.pptx)",
             type=["pptx"],
@@ -3593,7 +3795,11 @@ def render_template_step():
         if uploads:
             for f in uploads:
                 st.session_state["uploaded_templates"][f.name] = f.getvalue()
+                st.session_state["template_layout_choices"].pop(f.name, None)
+                for role in LAYOUT_ROLES:
+                    st.session_state.pop(f"layout_{role}_{f.name}", None)
             st.session_state["selected_template_name"] = uploads[-1].name
+            st.session_state.pop("tpl_choice", None)
             st.session_state["uploader_ver"] += 1
             clear_service_outputs()
             st.rerun()
@@ -3632,7 +3838,7 @@ def render_template_step():
             st.session_state["hidden_section_ids"] = new_hidden
             clear_service_outputs()
     elif template_ok:
-        st.info(f'This template has no "{DIVIDER_LAYOUT_NAME}" slides, so songs can\'t be placed into sections.')
+        st.info('This template has no section dividers, so songs go at the end of the deck.')
 
     render_backgrounds_and_text()
 
@@ -3667,7 +3873,10 @@ def render_template_step():
 # =========================================================
 def render_docx_tab():
     if not st.session_state.get("template_sections"):
-        st.info("Load a template in step 1 first, so songs can go under its sections.")
+        st.info(
+            "Importing from Word needs a template with section dividers. "
+            "Choose one in step 1, or add songs another way."
+        )
         return
     f = st.file_uploader(
         "Order of service (.docx)",
